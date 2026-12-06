@@ -32,6 +32,15 @@ MAQUINA ?= $(shell hostname)
 # Rodadas completas do experimento (RODADAS=5 -> results/<MAQUINA>/rodada-1 ... rodada-5)
 RODADAS ?= 1
 
+# MPI (versao MPI do brute-force: make brute-force-mpi, make experimento-with-mpi). Padrao do OpenMPI:
+# um processo por nucleo, processos vizinhos em nucleos vizinhos (o mesmo que OMP_PLACES=cores e
+# OMP_PROC_BIND=close fazem com as threads). --oversubscribe e overload-allowed deixam rodar mais processos que
+# nucleos (32 processos nos 24 nucleos do i9, como as 32 threads do OpenMP). Com MPICH, troque por
+# MPIRUN_FLAGS="-bind-to core".
+MPICXX ?= mpicxx
+MPIRUN ?= mpirun
+MPIRUN_FLAGS ?= --oversubscribe --map-by core --bind-to core:overload-allowed
+
 # Fixa cada thread OpenMP num nucleo (threads vizinhas em nucleos vizinhos): sem isso o SO migra as
 # threads entre nucleos no meio da medicao e o tempo fica ruidoso.
 export OMP_PROC_BIND ?= close
@@ -56,6 +65,11 @@ BF_HDRS := $(wildcard $(BF_DIR)/*.h $(COMMON_DIR)/*.h)
 SEARCH_DATASET := $(if $(filter command line environment,$(origin DATASET)),$(DATASET),auto)
 BF_ARGS := --dataset $(SEARCH_DATASET) --queries $(QUERIES) --k $(K) --repeats $(REPEATS) --out $(RESULTS_DIR)/brute-force
 
+# Versao MPI: o mesmo main.cpp compilado com -DUSE_MPI pelo mpicxx, com a busca de brute_force_mpi.cpp
+BF_MPI_BIN := $(BIN_DIR)/brute_force_mpi
+BF_MPI_SRCS := $(BF_DIR)/main.cpp $(BF_DIR)/brute_force_mpi.cpp $(COMMON_DIR)/shm_db.cpp $(COMMON_DIR)/metrics.cpp
+MPI_LAUNCH := $(MPIRUN) $(MPIRUN_FLAGS)
+
 MEMBW_BIN := $(BIN_DIR)/membw
 MEMBW_DIR := $(SCRIPTS_DIR)/membw
 MEMBW_SRCS := $(MEMBW_DIR)/membw.cpp $(COMMON_DIR)/metrics.cpp
@@ -69,7 +83,8 @@ LSH_ARGS := --dataset $(SEARCH_DATASET) --queries $(QUERIES) --k $(K) --repeats 
             --seed $(SEED) --out $(RESULTS_DIR)/lsh
 
 .PHONY: all database download download-10m construct-db up-db down-db status-db test-db brute-force \
-        brute-force-seq bench-brute-force lsh lsh-seq bench-lsh membw experimento energia clean
+        brute-force-seq bench-brute-force brute-force-mpi bench-brute-force-mpi lsh lsh-seq bench-lsh membw \
+        experimento experimento-with-mpi energia clean
 
 all: database $(BF_BIN) $(LSH_BIN) $(MEMBW_BIN)
 
@@ -140,6 +155,21 @@ brute-force-seq: $(BF_BIN)
 bench-brute-force: $(BF_BIN)
 	@$(BF_DIR)/bench.sh "$(BF_BIN)" "$(THREAD_LIST)" $(BF_ARGS)
 
+$(BF_MPI_BIN): $(BF_MPI_SRCS) $(BF_HDRS)
+	@command -v $(MPICXX) > /dev/null || { echo "erro: $(MPICXX) nao encontrado. Instale o MPI:"; \
+	  echo "      sudo apt install openmpi-bin libopenmpi-dev   (Ubuntu/WSL)"; exit 1; }
+	@mkdir -p $(BIN_DIR)
+	$(MPICXX) $(CXXFLAGS) -DUSE_MPI -DOMPI_SKIP_MPICXX -DMPICH_SKIP_MPICXX -I$(COMMON_DIR) -I$(BF_DIR) -o $@ $(BF_MPI_SRCS) $(LDFLAGS)
+
+# Busca brute-force com MPI: THREADS processos no lugar de THREADS threads (precisa do banco no ar)
+brute-force-mpi: $(BF_MPI_BIN)
+	@OMP_NUM_THREADS=1 $(MPI_LAUNCH) -np $(THREADS) $(BF_MPI_BIN) $(BF_ARGS)
+
+# Como o bench-brute-force, mas o paralelo e o MPI: sequencial (bin/brute_force --seq) + MPI com cada valor de
+# THREAD_LIST como numero de processos
+bench-brute-force-mpi: $(BF_BIN) $(BF_MPI_BIN)
+	@MPI_BIN="$(BF_MPI_BIN)" MPI_LAUNCH="$(MPI_LAUNCH)" $(BF_DIR)/bench.sh "$(BF_BIN)" "$(THREAD_LIST)" $(BF_ARGS)
+
 $(LSH_BIN): $(LSH_SRCS) $(LSH_HDRS)
 	@mkdir -p $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) -I$(COMMON_DIR) -I$(LSH_DIR) -o $@ $(LSH_SRCS) $(LDFLAGS)
@@ -167,13 +197,20 @@ membw: $(MEMBW_BIN)
 # Protocolo completo numa tacada so, em results/$(MAQUINA)/: informacoes da maquina, janela ociosa (base da
 # energia), banda de memoria, e para cada dataset sobe o banco sozinho, roda o brute-force (sequencial +
 # THREAD_LIST) e o LSH sequencial em cada LSH_CONFIGS, e derruba o banco. Ver scripts/experimento.sh.
-experimento: all
+#
+# experimento-with-mpi: o mesmo protocolo, mas o brute-force paralelo roda a versao MPI (THREAD_LIST vira o
+# numero de processos do mpirun) no lugar da OpenMP. Grava em results/$(MAQUINA)-mpi/, ao lado da rodada OpenMP.
+experimento-with-mpi: PARALELO = mpi
+experimento-with-mpi: SUFIXO = -mpi
+experimento-with-mpi: $(BF_MPI_BIN)
+experimento experimento-with-mpi: all
 	@for r in $$(seq $(RODADAS)); do \
-	  m="$(MAQUINA)"; if [ "$(RODADAS)" -gt 1 ]; then m="$(MAQUINA)/rodada-$$r"; fi; \
+	  m="$(MAQUINA)$(SUFIXO)"; if [ "$(RODADAS)" -gt 1 ]; then m="$(MAQUINA)$(SUFIXO)/rodada-$$r"; fi; \
 	  echo "### rodada $$r de $(RODADAS) -> results/$$m"; \
 	 MAQUINA="$$m" QUERIES="$(QUERIES)" K="$(K)" REPEATS="$(REPEATS)" THREAD_LIST="$(THREAD_LIST)" \
 	 THREAD_LIST_10M="$(THREAD_LIST_10M)" LSH_CONFIGS="$(LSH_CONFIGS)" LSH_CONFIGS_10M="$(LSH_CONFIGS_10M)" \
-	 SEED="$(SEED)" $(SCRIPTS_DIR)/experimento.sh || exit 1; \
+	 SEED="$(SEED)" PARALELO="$(PARALELO)" MPI_BIN="$(BF_MPI_BIN)" MPI_LAUNCH="$(MPI_LAUNCH)" \
+	 $(SCRIPTS_DIR)/experimento.sh || exit 1; \
 	done
 
 # Energia no WSL (sem RAPL no Linux): refaz o calculo a partir do RAPL do Windows gravado pelo experimento

@@ -15,7 +15,8 @@
 # THREAD_LIST, THREAD_LIST_10M (padrao = THREAD_LIST), LSH_CONFIGS (L:K:w ...), LSH_CONFIGS_10M (padrao =
 # LSH_CONFIGS), SEED, IDLE_S (janela ociosa,
 # padrao 60 s), PULAR_LSH_10M=1, SEM_PAUSA=1 (nao espera Enter para o HWiNFO), CONTINUAR=1 (aceita pasta
-# de resultados ja existente).
+# de resultados ja existente), PARALELO=mpi (brute-force paralelo com MPI_BIN via MPI_LAUNCH no lugar do OpenMP;
+# e o que o `make experimento-with-mpi` passa).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -30,6 +31,13 @@ LSH_CONFIGS="${LSH_CONFIGS:-8:8:1000 32:10:800 32:12:1000 32:14:1200 40:14:1300}
 LSH_CONFIGS_10M="${LSH_CONFIGS_10M:-$LSH_CONFIGS}"
 SEED="${SEED:-42}"
 IDLE_S="${IDLE_S:-60}"
+PARALELO="${PARALELO:-openmp}"
+MPI_BIN="${MPI_BIN:-bin/brute_force_mpi}"
+MPI_LAUNCH="${MPI_LAUNCH:-mpirun}"
+if [[ $PARALELO == mpi ]]; then
+    [[ -x "$MPI_BIN" ]] || { echo "erro: $MPI_BIN nao existe (make $MPI_BIN)"; exit 1; }
+    command -v "${MPI_LAUNCH%% *}" > /dev/null || { echo "erro: ${MPI_LAUNCH%% *} nao encontrado (sudo apt install openmpi-bin)"; exit 1; }
+fi
 
 OUT="results/$MAQUINA"
 if [[ -d "$OUT" && -n "$(ls -A "$OUT" 2>/dev/null)" && -z "${CONTINUAR:-}" ]]; then
@@ -77,6 +85,10 @@ elif [[ -e /sys/class/powercap/intel-rapl:0/energy_uj ]]; then RAPL="sem permiss
     echo "threads: $THREAD_LIST | threads 10M: $THREAD_LIST_10M"
     echo "lsh (L:K:w): $LSH_CONFIGS | lsh 10M: $LSH_CONFIGS_10M"
     echo "OMP_PROC_BIND=${OMP_PROC_BIND:-unset} OMP_PLACES=${OMP_PLACES:-unset}"
+    echo "brute-force paralelo: $PARALELO"
+    if [[ $PARALELO == mpi ]]; then
+        echo "mpi: $MPI_LAUNCH -np <N> $MPI_BIN | $(${MPI_LAUNCH%% *} --version 2>&1 | head -1)"
+    fi
     echo
     echo "== cpu"
     lscpu | grep -E '^(CPU\(s\)|Model name|Thread\(s\) per core|Core\(s\) per socket|Socket\(s\)|L3 cache|CPU max MHz):' || true
@@ -203,11 +215,17 @@ for ds in $DATASETS; do
 
     tl="$THREAD_LIST"; [[ $ds == sift10m ]] && tl="$THREAD_LIST_10M"
     echo
-    echo "-- brute-force ($ds): sequencial + threads $tl"
     t=$(now)
-    scripts/brute-force/bench.sh bin/brute_force "$tl" --dataset "$ds" --queries "$QUERIES" --k "$K" \
-        --repeats "$REPEATS" --out "$OUT/brute-force"
-    fase brute-force "$ds" - "$t"
+    if [[ $PARALELO == mpi ]]; then
+        echo "-- brute-force ($ds): sequencial + MPI com $tl processos"
+        MPI_BIN="$MPI_BIN" MPI_LAUNCH="$MPI_LAUNCH" scripts/brute-force/bench.sh bin/brute_force "$tl" \
+            --dataset "$ds" --queries "$QUERIES" --k "$K" --repeats "$REPEATS" --out "$OUT/brute-force"
+    else
+        echo "-- brute-force ($ds): sequencial + threads $tl"
+        scripts/brute-force/bench.sh bin/brute_force "$tl" --dataset "$ds" --queries "$QUERIES" --k "$K" \
+            --repeats "$REPEATS" --out "$OUT/brute-force"
+    fi
+    fase brute-force "$ds" "$PARALELO" "$t"
 
     if [[ $ds == sift10m && -n "${PULAR_LSH_10M:-}" ]]; then
         aviso "sift10m: LSH pulado (PULAR_LSH_10M=1)"

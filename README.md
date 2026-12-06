@@ -119,6 +119,25 @@ só com o SIFT1M (`DATASETS=sift1m`) e ~12 h com os dois datasets.
 
 Para rodar um dataset só: `DATASETS=sift1m`. Se a máquina não tiver RAM para o LSH do 10M: `PULAR_LSH_10M=1`.
 
+**2b. Versão MPI (adendo da disciplina):** o mesmo protocolo, mas o brute-force paralelo roda com MPI
+(`THREAD_LIST` vira o número de processos do `mpirun`) no lugar do OpenMP. O sequencial, a banda de memória e o
+LSH continuam iguais, para dar para comparar direto com a rodada OpenMP:
+
+```bash
+sudo apt install openmpi-bin libopenmpi-dev   # uma vez (Ubuntu/WSL)
+make experimento-with-mpi MAQUINA=suss DATASETS=sift1m
+```
+
+Vai para `results/<MAQUINA>-mpi/` (ex.: `results/suss-mpi/`), com a mesma estrutura de pastas. No `runs.csv`,
+`algorithm = brute-force-mpi` e `threads` = número de processos. Aceita as mesmas opções do `make experimento`
+(`RODADAS`, `DATASETS`, ...). O `mpirun` usa `--map-by core --bind-to core` (o equivalente de
+`OMP_PLACES=cores` + `OMP_PROC_BIND=close`); para mudar, `MPIRUN_FLAGS="..."`. Avisos do Open MPI do tipo
+"failed to bind memory" (comuns em contêiner/VM) não atrapalham a execução.
+
+Como funciona: cada processo se pluga no mesmo banco em memória compartilhada (a base não é copiada), varre a sua
+faixa `[N*r/P, N*(r+1)/P)` (a mesma divisão das threads) e manda o seu top-K para o rank 0 com `MPI_Gather`; o
+rank 0 mescla, mede tempo/energia e grava os CSVs. Ver `scripts/brute-force/brute_force_mpi.cpp`.
+
 **3. Energia:** com RAPL (Linux) ela já está nos CSVs, e com o contador do Windows é calculada no fim do
 experimento. Só no caso do HWiNFO: pare o log e rode
 
@@ -169,6 +188,8 @@ sozinho, mas dá para rodar as partes separadas:
 make up-db-1m                     # terminal 1: sobe o banco (Ctrl+C derruba); ou up-db-10m
 make status-db-1m                 # terminal 2: confere se está no ar e íntegro
 make bench-brute-force            # sequencial + THREAD_LIST, com speedup e eficiência
+make brute-force-mpi THREADS=8    # brute-force com 8 processos MPI
+make bench-brute-force-mpi        # sequencial + MPI com cada valor de THREAD_LIST como nº de processos
 make lsh-seq                      # LSH sequencial na configuração padrão
 make lsh-seq LSH_TABLES=40 LSH_HASHES=14 LSH_WIDTH=1300
 make membw                        # banda de memória (não precisa do banco)

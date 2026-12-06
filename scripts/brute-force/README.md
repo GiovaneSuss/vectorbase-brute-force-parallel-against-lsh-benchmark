@@ -7,9 +7,17 @@ compartilhada (`attach_db`, ponteiros `const` — sem cópia).
   - `bf_search_sequential`: uma thread, sem OpenMP, varre os N vetores mantendo o top-K (baseline do speedup).
   - `bf_search_parallel`: a base é dividida em T faixas contíguas de índice de vetor (`[N*t/T, N*(t+1)/T)`);
     cada thread mantém um top-K local e, depois da barreira, um merge sequencial gera o top-K global.
+- `brute_force_mpi.{h,cpp}` — `bf_search_mpi`: a mesma divisão em faixas, mas com P processos MPI. Cada
+  processo lê a sua faixa direto do banco em memória compartilhada, e os top-K locais vão para o rank 0 por
+  `MPI_Gather` (k pares `MPI_FLOAT_INT` por processo e por query), onde são mesclados.
 - `main.cpp` — o experimento (`bin/brute_force`): aquecimento fora do tempo, R repetições sobre as Q primeiras
   queries, medições e CSVs.
-- `bench.sh` — varredura: sequencial + paralelo para cada número de threads, com speedup e eficiência.
+  Compilado com `-DUSE_MPI` pelo `mpicxx` vira o `bin/brute_force_mpi` (`mpirun -np P bin/brute_force_mpi ...`):
+  o rank 0 mede tempo e energia, soma o CPU dos P processos e grava os CSVs (pasta `<data-hora>_mpiP`,
+  `algorithm = brute-force-mpi`); o `threads.csv` passa a ter uma linha por processo. O `merge_s` no MPI inclui
+  a espera no `MPI_Gather`.
+- `bench.sh` — varredura: sequencial + paralelo para cada número de threads, com speedup e eficiência. Com
+  `MPI_BIN` no ambiente, o paralelo é o MPI (`make bench-brute-force-mpi`).
 
 ## O que é medido
 

@@ -8,6 +8,12 @@
 // mede tempo, CPU e energia, confere o recall@K contra o ground truth e grava os CSVs em
 // <out>/<data-hora>_<seq|tN>/ (summary.csv por repeticao, threads.csv por thread, queries.csv por query) e uma
 // linha agregada em <out>/runs.csv.
+//
+// Compilado com -DUSE_MPI (bin/brute_force_mpi, via mpicxx) vira a versao MPI: rodar com
+// `mpirun -np P bin/brute_force_mpi ...`. Os P processos dividem a base como as P threads do OpenMP
+// (bf_search_mpi), o rank 0 mede o tempo/energia, junta as estatisticas dos outros e grava os CSVs
+// (algorithm = brute-force-mpi, threads = P processos, pasta <data-hora>_mpiP). O sequencial continua sendo o
+// bin/brute_force --seq.
 
 #include <algorithm>
 #include <cmath>
@@ -23,6 +29,11 @@
 #include <sys/stat.h>
 
 #include "brute_force.h"
+#ifdef USE_MPI
+#include <mpi.h>
+
+#include "brute_force_mpi.h"
+#endif
 #include "metrics.h"
 #include "recall.h"
 #include "shm_db.h"
@@ -33,6 +44,7 @@ struct Options {
     std::string dataset = "auto"; // auto = o unico banco no ar
     bool sequential = false;
     int threads = 1;
+    bool threads_set = false; // --threads informado (na versao MPI precisa bater com o numero de processos)
     int queries = 1024;
     int k = 10;
     int repeats = 5;
@@ -56,7 +68,7 @@ Options parse(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--dataset") o.dataset = next();
-        else if (a == "--threads") o.threads = std::stoi(next());
+        else if (a == "--threads") o.threads = std::stoi(next()), o.threads_set = true;
         else if (a == "--seq") o.sequential = true;
         else if (a == "--queries") o.queries = std::stoi(next());
         else if (a == "--k") o.k = std::stoi(next());
@@ -84,12 +96,39 @@ struct RepeatResult {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef USE_MPI
+    MPI_Init(&argc, &argv);
+    int rank = 0, nprocs = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
+    const char* unit = "processos";
+#else
+    const int rank = 0;
+    const char* unit = "threads";
+#endif
+    const bool root = rank == 0; // so o rank 0 imprime, mede energia e grava os CSVs
+
     Options opt;
     try {
         opt = parse(argc, argv);
+#ifdef USE_MPI
+        if (opt.sequential)
+            throw std::runtime_error("a versao MPI nao tem --seq: o sequencial e o bin/brute_force --seq");
+        if (opt.threads_set && opt.threads != nprocs)
+            throw std::runtime_error("--threads " + std::to_string(opt.threads) + " diferente dos " +
+                                     std::to_string(nprocs) + " processos do mpirun (-np)");
+        opt.threads = nprocs;
+#endif
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "erro: %s\n", e.what());
-        return usage();
+        int code = 2;
+        if (root) {
+            std::fprintf(stderr, "erro: %s\n", e.what());
+            code = usage();
+        }
+#ifdef USE_MPI
+        MPI_Finalize();
+#endif
+        return code;
     }
 
     try {
@@ -104,38 +143,63 @@ int main(int argc, char** argv) {
 
         const int T = opt.threads;
         const int n = h.n_base, d = h.d, k = opt.k, Q = opt.queries;
+#ifdef USE_MPI
+        const std::string algorithm = "brute-force-mpi";
+        const std::string mode = "MPI, " + std::to_string(T) + " processos";
+#else
         const std::string algorithm = opt.sequential ? "brute-force-seq" : "brute-force-par";
+        const std::string mode = opt.sequential ? "sequencial" : "paralelo, " + std::to_string(T) + " threads";
+#endif
 
-        std::printf("[brute-force] %s | banco '%s' (%d x %d) | %d queries | k=%d | %d repeticao(oes)\n",
-                    opt.sequential ? "sequencial" : ("paralelo, " + std::to_string(T) + " threads").c_str(),
-                    h.dataset, n, d, Q, k, opt.repeats);
+        if (root)
+            std::printf("[brute-force] %s | banco '%s' (%d x %d) | %d queries | k=%d | %d repeticao(oes)\n",
+                        mode.c_str(), h.dataset, n, d, Q, k, opt.repeats);
 
         std::vector<Neighbor> results(size_t(Q) * k);
         std::vector<Neighbor> scratch(size_t(T) * k);
         std::vector<ThreadStats> warm(T);
         double warm_merge = 0;
+#ifdef USE_MPI
+        std::vector<Neighbor> local(k); // top-k deste processo; `scratch` faz o papel do buffer do Gather no rank 0
+#endif
 
         // Aquecimento (fora do tempo): uma query completa carrega a base na cache/TLB e, no paralelo, cria o
-        // pool de threads do OpenMP — sem isso a primeira repeticao pagaria esses custos sozinha.
+        // pool de threads do OpenMP (no MPI, estabelece as conexoes entre os processos) — sem isso a primeira
+        // repeticao pagaria esses custos sozinha.
+#ifdef USE_MPI
+        bf_search_mpi(db.base, n, d, db.queries, k, rank, T, MPI_COMM_WORLD, local, scratch, warm[0], warm_merge,
+                      results.data());
+#else
         if (opt.sequential) bf_search_sequential(db.base, n, d, db.queries, k, results.data());
         else bf_search_parallel(db.base, n, d, db.queries, k, T, scratch, warm.data(), warm_merge, results.data());
+#endif
 
         EnergyMeter energy;
-        if (!energy.available()) std::printf("  energia: %s — gravando NA\n", energy.unavailable_reason().c_str());
+        const bool measure_energy = root && energy.available(); // RAPL e do pacote inteiro: so o rank 0 le
+        if (root && !energy.available())
+            std::printf("  energia: %s — gravando NA\n", energy.unavailable_reason().c_str());
 
         std::vector<RepeatResult> reps;
         for (int r = 0; r < opt.repeats; r++) {
             RepeatResult rr;
             rr.threads.assign(T, ThreadStats{});
+#ifdef USE_MPI
+            ThreadStats mine; // estatisticas deste processo; vao para rr.threads no rank 0 no fim da repeticao
+            MPI_Barrier(MPI_COMM_WORLD); // todos comecam juntos
+#endif
 
             ProcessUsage u0 = process_usage();
-            if (energy.available()) energy.start();
+            if (measure_energy) energy.start();
             rr.start_unix = unix_time();
             const double t0 = wall_time();
 
             for (int q = 0; q < Q; q++) {
                 const float* query = db.queries + size_t(q) * d;
                 Neighbor* out = &results[size_t(q) * k];
+#ifdef USE_MPI
+                bf_search_mpi(db.base, n, d, query, k, rank, T, MPI_COMM_WORLD, local, scratch, mine, rr.merge_s,
+                              out);
+#else
                 if (opt.sequential) {
                     const double w0 = wall_time(), c0 = thread_cpu_time();
                     bf_search_sequential(db.base, n, d, query, k, out);
@@ -146,24 +210,59 @@ int main(int argc, char** argv) {
                 } else {
                     bf_search_parallel(db.base, n, d, query, k, T, scratch, rr.threads.data(), rr.merge_s, out);
                 }
+#endif
             }
 
+#ifdef USE_MPI
+            MPI_Barrier(MPI_COMM_WORLD); // a repeticao so termina quando o ultimo processo termina
+#endif
             rr.search_s = wall_time() - t0;
             rr.end_unix = unix_time();
-            if (energy.available()) rr.energy_j = energy.stop_joules();
+            if (measure_energy) rr.energy_j = energy.stop_joules();
             ProcessUsage u1 = process_usage();
             rr.cpu_s = (u1.user_s - u0.user_s) + (u1.sys_s - u0.sys_s);
             rr.usage_delta.invol_ctx_switches = u1.invol_ctx_switches - u0.invol_ctx_switches;
             rr.usage_delta.vol_ctx_switches = u1.vol_ctx_switches - u0.vol_ctx_switches;
             rr.usage_delta.minor_faults = u1.minor_faults - u0.minor_faults;
             rr.usage_delta.max_rss_kb = u1.max_rss_kb;
+#ifdef USE_MPI
+            // No MPI cada processo tem o seu getrusage: o CPU e as trocas de contexto do "processo" passam a ser
+            // a soma dos P processos (o equivalente ao processo unico com P threads do OpenMP); RSS = o maior.
+            {
+                double cpu_sum = 0;
+                long counts[3] = {rr.usage_delta.invol_ctx_switches, rr.usage_delta.vol_ctx_switches,
+                                  rr.usage_delta.minor_faults};
+                long counts_sum[3] = {0, 0, 0};
+                long rss_max = 0;
+                MPI_Reduce(&rr.cpu_s, &cpu_sum, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+                MPI_Reduce(counts, counts_sum, 3, MPI_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+                MPI_Reduce(&rr.usage_delta.max_rss_kb, &rss_max, 1, MPI_LONG, MPI_MAX, 0, MPI_COMM_WORLD);
+                MPI_Gather(&mine, int(sizeof(ThreadStats)), MPI_BYTE, rr.threads.data(), int(sizeof(ThreadStats)),
+                           MPI_BYTE, 0, MPI_COMM_WORLD);
+                rr.cpu_s = cpu_sum;
+                rr.usage_delta.invol_ctx_switches = counts_sum[0];
+                rr.usage_delta.vol_ctx_switches = counts_sum[1];
+                rr.usage_delta.minor_faults = counts_sum[2];
+                rr.usage_delta.max_rss_kb = rss_max;
+            }
+#endif
 
-            std::printf("  repeticao %d: %.3f s (%.2f ms/query, merge %.3f ms) | CPU %.2f s (%.0f%% de %d threads)%s\n",
-                        r + 1, rr.search_s, rr.search_s * 1e3 / Q, rr.merge_s * 1e3, rr.cpu_s,
-                        100.0 * rr.cpu_s / (rr.search_s * T), T,
-                        std::isnan(rr.energy_j) ? "" : (" | " + fmt(rr.energy_j, 2) + " J").c_str());
+            if (root)
+                std::printf("  repeticao %d: %.3f s (%.2f ms/query, merge %.3f ms) | CPU %.2f s (%.0f%% de %d %s)%s\n",
+                            r + 1, rr.search_s, rr.search_s * 1e3 / Q, rr.merge_s * 1e3, rr.cpu_s,
+                            100.0 * rr.cpu_s / (rr.search_s * T), T, unit,
+                            std::isnan(rr.energy_j) ? "" : (" | " + fmt(rr.energy_j, 2) + " J").c_str());
             reps.push_back(std::move(rr));
         }
+
+#ifdef USE_MPI
+        // Daqui para baixo (recall, impressao e CSVs) e so o rank 0, que tem o resultado e as estatisticas de todos.
+        if (!root) {
+            detach_db(db);
+            MPI_Finalize();
+            return 0;
+        }
+#endif
 
         // Brute-force e exato: o recall esperado e 1.0 (ver common/recall.h sobre empates de distancia).
         const std::vector<QueryRecall> per_query =
@@ -193,7 +292,11 @@ int main(int argc, char** argv) {
         // Banda efetiva: cada query le a base inteira (n * d floats) — compara com o teto medido pelo membw.
         const double effective_gbps = double(n) * d * sizeof(float) * Q / search_mean / 1e9;
 
+#ifdef USE_MPI
+        const std::string run_id = timestamp_id() + "_mpi" + std::to_string(T);
+#else
         const std::string run_id = timestamp_id() + "_" + (opt.sequential ? "seq" : "t" + std::to_string(T));
+#endif
         const std::string run_dir = unique_run_dir(opt.out_dir + "/" + run_id);
         make_dirs(run_dir);
 
@@ -204,8 +307,8 @@ int main(int argc, char** argv) {
         std::printf("  banda efetiva: %.1f GB/s (base inteira lida por query)\n", effective_gbps);
         // CPU do processo inclui o tempo em que as threads do OpenMP ficam "girando" esperando a proxima regiao
         // paralela — isso tambem gasta energia, por isso e esse o numero usado como proxy de energia.
-        std::printf("  CPU: %.2f s por repeticao (%.0f%% de utilizacao media das %d threads)\n", cpu_mean,
-                    100 * cpu_util, T);
+        std::printf("  CPU: %.2f s por repeticao (%.0f%% de utilizacao media de %d %s)\n", cpu_mean,
+                    100 * cpu_util, T, unit);
         if (!std::isnan(energy_mean))
             std::printf("  energia: %.2f J por repeticao (%.2f W medios, %.3f mJ/query)\n", energy_mean,
                         energy_mean / search_mean, energy_mean * 1e3 / Q);
@@ -287,9 +390,15 @@ int main(int argc, char** argv) {
         std::printf("\n  CSVs gravados em %s/ (e uma linha em %s/runs.csv)\n", run_dir.c_str(), opt.out_dir.c_str());
 
         detach_db(db);
+#ifdef USE_MPI
+        MPI_Finalize();
+#endif
         return 0;
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "erro: %s\n", e.what());
+        std::fprintf(stderr, "erro (rank %d): %s\n", rank, e.what());
+#ifdef USE_MPI
+        MPI_Abort(MPI_COMM_WORLD, 1); // os outros processos podem estar parados num Gather: derruba todos
+#endif
         return 1;
     }
 }
